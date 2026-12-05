@@ -8,10 +8,9 @@ RUN npm run build
 
 # Browser extension packages (Chrome and Firefox), served from /api/extension.
 FROM node:22.12-bookworm-slim AS extension
-ARG NODECK_VERSION=dev
 WORKDIR /src/extension
 COPY extension/ ./
-RUN NODECK_VERSION="$NODECK_VERSION" node build.mjs --out /out
+RUN node build.mjs --out /out
 
 FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build
 WORKDIR /src

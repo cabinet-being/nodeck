@@ -12,8 +12,9 @@ const option = (name) => { const index = args.indexOf(name); return index >= 0 ?
 const out = resolve(option('--out') ?? join(root, 'dist'));
 const baseManifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'));
 
-// Browsers need 1–4 dot-separated numbers; "v0.2.0-rc1" becomes "0.2.0", anything else keeps manifest.json's.
-const requested = (option('--version') ?? process.env.NODECK_VERSION ?? '').replace(/^v/, '').match(/^\d+(\.\d+){0,3}/)?.[0];
+// The extension has its own version in manifest.json (not nodeck's), so browsers see it rise with each
+// extension release. --version overrides it; browsers need 1–4 dot-separated numbers, so "v0.2.0-rc1" becomes "0.2.0".
+const requested = (option('--version') ?? '').replace(/^v/, '').match(/^\d+(\.\d+){0,3}/)?.[0];
 const version = requested ?? baseManifest.version;
 
 const targets = {

@@ -24,6 +24,7 @@ All notable changes to nodeck are documented here. The format follows [Keep a Ch
 
 ### Fixed
 
+- **Browser extension packages showed nodeck's version.** The Docker build stamped the server version (0.1.5) into the extension instead of its own; the packages now carry the version from `extension/manifest.json`.
 - **Actual size cut off the top of tall images.** A long comic strip opened at actual size could not be scrolled to its first part; the viewer now starts at the image's top-left edge and scrolls to every side.
 - **Import stuck at "0 of N analyzed".** Speech recognition of a long video shares the analysis lock with image tagging and can hold it for up to 22 minutes per attempt, retried up to five times, so new uploads waited for hours. Speech now waits while regular image jobs are ready; tagging an image takes seconds.
 - **A comic or set needed two pages to be created, and a page could not be added anywhere else.** One page is now enough (from **Select**, **Group existing** or an upload). Pages of another comic or set can be selected and are moved out of it, with a note in the panel saying how many; a page's ··· menu offers **Move to another comic or set**. `POST /api/cards/collections` and `PUT /api/cards/{id}/children` accept `moveFromOtherCollections: true` (default false keeps the old refusal); the old collection keeps its other pages in order.
