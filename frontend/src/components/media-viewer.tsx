@@ -87,8 +87,8 @@ export function MediaViewer({ kind, src, alt, posterUrl, fallbackSrc, contentRef
       <div
         ref={contentRef}
         className={cn(
-          'flex items-center justify-center',
-          kind === 'image' && actualSize ? 'overflow-auto' : 'overflow-hidden',
+          'flex',
+          kind === 'image' && actualSize ? 'overflow-auto' : 'items-center justify-center overflow-hidden',
           fullscreen ? 'h-full' : 'min-h-[16rem] sm:min-h-[28rem]',
         )}
         style={fullscreen ? undefined : { maxHeight: 'calc(100dvh - 7rem)' }}
@@ -100,6 +100,10 @@ export function MediaViewer({ kind, src, alt, posterUrl, fallbackSrc, contentRef
             label={alt || 'Video'}
             videoClassName="max-h-[calc(100dvh-7rem)]"
           />
+        ) : actualSize ? (
+          // Centred with auto margins, not flex alignment: an image larger than the frame then starts
+          // at the top-left edge and can be scrolled to every side (flex centring cuts off the top).
+          <div className="m-auto shrink-0">{wrapImage ? wrapImage(image, { actualSize }) : image}</div>
         ) : (
           wrapImage ? wrapImage(image, { actualSize }) : image
         )}
