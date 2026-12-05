@@ -17,6 +17,7 @@ public static class CardEndpoints
         group.MapPost("", CreateCardAsync);
         group.MapPost("/collections", CreateExistingCollectionAsync);
         group.MapPost("/import-url", MediaUrlImport.ImportAsync);
+        group.MapPost("/import-ugoira", UgoiraImport.ImportAsync);
         group.MapPost("/duplicates", FindDuplicatesAsync);
         group.MapPost("/{id:long}/children/{childId:long}/move", MoveChildAsync);
         group.MapGet("/creation-requests/{scope}/{key}", GetCreationRequestAsync);

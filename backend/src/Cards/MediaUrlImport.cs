@@ -43,67 +43,87 @@ public static class MediaUrlImport
         var tempPath = Path.Combine(Path.GetTempPath(), $"nodeck-import-{Guid.NewGuid():N}");
         try
         {
-            string fileName;
-            long length;
-            using (var message = new HttpRequestMessage(HttpMethod.Get, url))
+            var download = await DownloadAsync(url, referer, page, tempPath, maxBytes, cancellationToken);
+            if (download.Error is not null) return download.Error;
+            var metadata = new JsonObject { ["imported_from_url"] = url.AbsoluteUri };
+            return await CreateMediaCardAsync(tempPath, download.FileName, download.Length, title, key, metadata,
+                repository, previewService, cancellationToken);
+        }
+        finally
+        {
+            try { File.Delete(tempPath); } catch (IOException) { }
+        }
+    }
+
+    internal sealed record Download(IResult? Error, string FileName, long Length);
+
+    /// <summary>Downloads `url` into `path` through the guarded client; Error is set when it cannot.</summary>
+    internal static async Task<Download> DownloadAsync(Uri url, Uri? referer, Uri? page, string path, long maxBytes,
+        CancellationToken cancellationToken)
+    {
+        using var message = new HttpRequestMessage(HttpMethod.Get, url);
+        message.Headers.TryAddWithoutValidation("User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36");
+        message.Headers.TryAddWithoutValidation("Accept", "image/*,video/*,*/*;q=0.8");
+        if (referer is not null) message.Headers.Referrer = referer;
+        if (page is not null) message.Options.Set(AllowedHostKey, page.Host);
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await Client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        }
+        catch (HttpRequestException exception) when (FindBlocked(exception) is { } blocked)
+        {
+            return new Download(Results.BadRequest(new { error = blocked.Message }), "", 0);
+        }
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException
+            && !cancellationToken.IsCancellationRequested)
+        {
+            return new Download(Results.Json(new { error = $"Could not download the file: {exception.Message}" },
+                statusCode: StatusCodes.Status502BadGateway), "", 0);
+        }
+
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode)
+                return new Download(Results.Json(new { error = $"The site answered {(int)response.StatusCode}." },
+                    statusCode: StatusCodes.Status502BadGateway), "", 0);
+            if (response.Content.Headers.ContentLength > maxBytes)
+                return new Download(TooLarge(maxBytes), "", 0);
+            await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
+            await using var output = File.Create(path);
+            var buffer = new byte[81920];
+            long length = 0;
+            int read;
+            while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
             {
-                message.Headers.TryAddWithoutValidation("User-Agent",
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36");
-                message.Headers.TryAddWithoutValidation("Accept", "image/*,video/*,*/*;q=0.8");
-                if (referer is not null) message.Headers.Referrer = referer;
-                if (page is not null) message.Options.Set(AllowedHostKey, page.Host);
-
-                HttpResponseMessage response;
-                try
-                {
-                    response = await Client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-                }
-                catch (HttpRequestException exception) when (FindBlocked(exception) is { } blocked)
-                {
-                    return Results.BadRequest(new { error = blocked.Message });
-                }
-                catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException
-                    && !cancellationToken.IsCancellationRequested)
-                {
-                    return Results.Json(new { error = $"Could not download the file: {exception.Message}" },
-                        statusCode: StatusCodes.Status502BadGateway);
-                }
-
-                using (response)
-                {
-                    if (!response.IsSuccessStatusCode)
-                        return Results.Json(new { error = $"The site answered {(int)response.StatusCode}." },
-                            statusCode: StatusCodes.Status502BadGateway);
-                    if (response.Content.Headers.ContentLength > maxBytes)
-                        return TooLarge(maxBytes);
-                    await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
-                    await using var output = File.Create(tempPath);
-                    var buffer = new byte[81920];
-                    length = 0;
-                    int read;
-                    while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
-                    {
-                        length += read;
-                        if (length > maxBytes) return TooLarge(maxBytes);
-                        await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                    }
-                    fileName = FileName(response.RequestMessage?.RequestUri ?? url);
-                }
+                length += read;
+                if (length > maxBytes) return new Download(TooLarge(maxBytes), "", 0);
+                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
             }
             if (length == 0)
-                return Results.Json(new { error = "The site sent an empty file." }, statusCode: StatusCodes.Status502BadGateway);
+                return new Download(Results.Json(new { error = "The site sent an empty file." },
+                    statusCode: StatusCodes.Status502BadGateway), "", 0);
+            return new Download(null, FileName(response.RequestMessage?.RequestUri ?? url), length);
+        }
+    }
 
-            await using var stream = File.OpenRead(tempPath);
+    /// <summary>Creates a media card from a file on disk, as an upload would (previews, idempotency).</summary>
+    internal static async Task<IResult> CreateMediaCardAsync(string path, string fileName, long length, string? title,
+        string? key, JsonObject extraMetadata, CardRepository repository, PreviewService previewService,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var stream = File.OpenRead(path);
             var file = new FormFile(stream, 0, length, "file", fileName)
             {
                 Headers = new HeaderDictionary(),
                 ContentType = "application/octet-stream",
             };
-            var metadata = new JsonObject
-            {
-                ["created_at"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
-                ["imported_from_url"] = url.AbsoluteUri,
-            };
+            var metadata = new JsonObject { ["created_at"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") };
+            foreach (var (name, value) in extraMetadata) metadata[name] = value?.DeepClone();
             var creation = key is null ? null : new CardCreationRequest("media", key,
                 await CardCreationHash.MediaAsync("media", title, null, [], file, cancellationToken));
             var created = await repository.CreateAsync(
@@ -121,17 +141,13 @@ public static class MediaUrlImport
         {
             return Results.StatusCode(CardEndpoints.TooEarlyStatusCode);
         }
-        finally
-        {
-            try { File.Delete(tempPath); } catch (IOException) { }
-        }
     }
 
     private static IResult TooLarge(long maxBytes) => Results.Json(
         new { error = $"The file is larger than the upload limit ({maxBytes / 1024 / 1024} MB)." },
         statusCode: StatusCodes.Status413PayloadTooLarge);
 
-    private static bool TryHttpUrl(string? value, out Uri url)
+    internal static bool TryHttpUrl(string? value, out Uri url)
     {
         url = null!;
         if (string.IsNullOrWhiteSpace(value) || value.Length > 2048) return false;

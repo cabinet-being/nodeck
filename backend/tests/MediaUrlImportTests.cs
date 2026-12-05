@@ -172,7 +172,7 @@ public sealed class MediaUrlImportTests
     }
 
     /// <summary>A small site on 127.0.0.1: a Referer-protected image, an open one, a redirect and large files.</summary>
-    private sealed class FileSite : IAsyncDisposable
+    internal sealed class FileSite : IAsyncDisposable
     {
         private readonly WebApplication _app;
         private int _requests;
@@ -188,7 +188,7 @@ public sealed class MediaUrlImportTests
 
         public string Url(string path) => BaseUrl + path;
 
-        public static async Task<FileSite> StartAsync()
+        public static async Task<FileSite> StartAsync(byte[]? zip = null)
         {
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -204,6 +204,9 @@ public sealed class MediaUrlImportTests
                 return Results.File(png, "image/png");
             });
             app.MapGet("/open.png", () => Results.File(png, "image/png"));
+            if (zip is not null)
+                app.MapGet("/frames.zip", (HttpRequest request) => string.IsNullOrEmpty(request.Headers.Referer.ToString())
+                    ? Results.StatusCode(403) : Results.File(zip, "application/zip"));
             app.MapGet("/redirect", (HttpRequest request) =>
                 Results.Redirect($"http://localhost:{request.Host.Port}/open.png"));
             app.MapGet("/big", () => Results.File(new byte[2 * 1024 * 1024], "application/octet-stream"));
