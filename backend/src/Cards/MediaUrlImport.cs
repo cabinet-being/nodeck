@@ -68,10 +68,13 @@ public static class MediaUrlImport
         if (referer is not null) message.Headers.Referrer = referer;
         if (page is not null) message.Options.Set(AllowedHostKey, page.Host);
 
+        // A site that stops sending is given up after StallTimeout, so the extension can try a smaller copy.
+        using var stall = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        stall.CancelAfter(StallTimeout);
         HttpResponseMessage response;
         try
         {
-            response = await Client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            response = await Client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, stall.Token);
         }
         catch (HttpRequestException exception) when (FindBlocked(exception) is { } blocked)
         {
@@ -80,7 +83,8 @@ public static class MediaUrlImport
         catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException
             && !cancellationToken.IsCancellationRequested)
         {
-            return new Download(Results.Json(new { error = $"Could not download the file: {exception.Message}" },
+            return new Download(stall.IsCancellationRequested ? Stalled() : Results.Json(
+                new { error = $"Could not download the file: {exception.Message}" },
                 statusCode: StatusCodes.Status502BadGateway), "", 0);
         }
 
@@ -91,16 +95,28 @@ public static class MediaUrlImport
                     statusCode: StatusCodes.Status502BadGateway), "", 0);
             if (response.Content.Headers.ContentLength > maxBytes)
                 return new Download(TooLarge(maxBytes), "", 0);
-            await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await using var output = File.Create(path);
-            var buffer = new byte[81920];
             long length = 0;
-            int read;
-            while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
+            try
             {
-                length += read;
-                if (length > maxBytes) return new Download(TooLarge(maxBytes), "", 0);
-                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                stall.CancelAfter(StallTimeout);
+                await using var input = await response.Content.ReadAsStreamAsync(stall.Token);
+                await using var output = File.Create(path);
+                var buffer = new byte[81920];
+                int read;
+                while ((read = await input.ReadAsync(buffer, stall.Token)) > 0)
+                {
+                    stall.CancelAfter(StallTimeout);
+                    length += read;
+                    if (length > maxBytes) return new Download(TooLarge(maxBytes), "", 0);
+                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                }
+            }
+            catch (Exception exception) when (exception is OperationCanceledException or IOException or HttpRequestException
+                && !cancellationToken.IsCancellationRequested)
+            {
+                return new Download(stall.IsCancellationRequested ? Stalled() : Results.Json(
+                    new { error = $"The download broke off: {exception.Message}" },
+                    statusCode: StatusCodes.Status502BadGateway), "", 0);
             }
             if (length == 0)
                 return new Download(Results.Json(new { error = "The site sent an empty file." },
@@ -108,6 +124,13 @@ public static class MediaUrlImport
             return new Download(null, FileName(response.RequestMessage?.RequestUri ?? url), length);
         }
     }
+
+    /// <summary>How long a site may send nothing (no headers or no bytes) before the download is given up.</summary>
+    internal static TimeSpan StallTimeout { get; set; } = TimeSpan.FromSeconds(45);
+
+    private static IResult Stalled() => Results.Json(
+        new { error = $"The site sent nothing for {StallTimeout.TotalSeconds:0} seconds." },
+        statusCode: StatusCodes.Status504GatewayTimeout);
 
     /// <summary>Creates a media card from a file on disk, as an upload would (previews, idempotency).</summary>
     internal static async Task<IResult> CreateMediaCardAsync(string path, string fileName, long length, string? title,

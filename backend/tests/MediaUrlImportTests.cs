@@ -39,6 +39,31 @@ public sealed class MediaUrlImportTests
     }
 
     [DatabaseFact]
+    public async Task ASiteThatStopsSendingIsGivenUpInsteadOfHanging()
+    {
+        await using var site = await FileSite.StartAsync();
+        await using var host = await ApiTestHost.CreateAsync();
+        var previous = MediaUrlImport.StallTimeout;
+        MediaUrlImport.StallTimeout = TimeSpan.FromSeconds(1);
+        try
+        {
+            foreach (var path in new[] { "/stall-body", "/stall-headers" })
+            {
+                var started = DateTime.UtcNow;
+                using var response = await Import(host, site.Url(path), referer: null, pageUrl: site.Url("/page"));
+                Assert.Equal(HttpStatusCode.GatewayTimeout, response.StatusCode);
+                Assert.Contains("sent nothing", await response.Content.ReadAsStringAsync());
+                Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(15), path);
+            }
+            Assert.Equal(0, await CountCards(host));
+        }
+        finally
+        {
+            MediaUrlImport.StallTimeout = previous;
+        }
+    }
+
+    [DatabaseFact]
     public async Task ASiteRefusalIsReportedAsBadGateway()
     {
         await using var site = await FileSite.StartAsync();
@@ -215,6 +240,19 @@ public sealed class MediaUrlImportTests
                 response.ContentType = "application/octet-stream";
                 var chunk = new byte[64 * 1024];
                 for (var i = 0; i < 40; i++) await response.Body.WriteAsync(chunk);
+            });
+            // Sends part of a file (or nothing), then goes silent, as an archive's overloaded file server does.
+            app.MapGet("/stall-body", async (HttpResponse response, CancellationToken aborted) =>
+            {
+                response.ContentType = "image/png";
+                await response.Body.WriteAsync(png.AsMemory(0, 8), aborted);
+                await response.Body.FlushAsync(aborted);
+                await Task.Delay(TimeSpan.FromSeconds(30), aborted);
+            });
+            app.MapGet("/stall-headers", async (CancellationToken aborted) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), aborted);
+                return Results.File(png, "image/png");
             });
             await app.StartAsync();
             var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();

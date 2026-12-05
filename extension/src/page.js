@@ -357,9 +357,26 @@
 
   /** Fetches a file the way the page sees it (cookies, blob: URLs) and returns it as a data URL. */
   async function fetchAsDataUrl(url) {
-    const response = await fetch(url, { credentials: 'include' });
-    if (!response.ok) throw new Error(`The site answered ${response.status}.`);
-    const blob = await response.blob();
+    // Given up when the site sends nothing for 45 seconds (as the extension's own download).
+    const abort = new AbortController();
+    let timer = setTimeout(() => abort.abort(), 45_000);
+    const restart = () => { clearTimeout(timer); timer = setTimeout(() => abort.abort(), 45_000); };
+    let blob;
+    try {
+      const response = await fetch(url, { credentials: 'include', signal: abort.signal });
+      if (!response.ok) throw new Error(`The site answered ${response.status}.`);
+      const reader = response.body.getReader();
+      const chunks = [];
+      for (;;) {
+        restart();
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+      blob = new Blob(chunks, { type: response.headers.get('Content-Type') ?? '' });
+    } finally {
+      clearTimeout(timer);
+    }
     return await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);

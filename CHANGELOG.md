@@ -24,6 +24,7 @@ All notable changes to nodeck are documented here. The format follows [Keep a Ch
 
 ### Fixed
 
+- **Kemono files failed when the full-size file could not be had.** The archive's file servers often refuse or stall on originals, and nothing was saved. Kemono and Pawchive images now fall back to the thumbnail (or the copy the page shows), marked "smaller copy"; downloads that send nothing for 45 seconds are given up instead of hanging, in nodeck and in the browser, and a failure names the reason for each copy tried.
 - **Browser extension packages showed nodeck's version.** The Docker build stamped the server version (0.1.5) into the extension instead of its own; the packages now carry the version from `extension/manifest.json`.
 - **Actual size cut off the top of tall images.** A long comic strip opened at actual size could not be scrolled to its first part; the viewer now starts at the image's top-left edge and scrolls to every side.
 - **Import stuck at "0 of N analyzed".** Speech recognition of a long video shares the analysis lock with image tagging and can hold it for up to 22 minutes per attempt, retried up to five times, so new uploads waited for hours. Speech now waits while regular image jobs are ready; tagging an image takes seconds.

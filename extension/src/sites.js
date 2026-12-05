@@ -147,10 +147,15 @@
       if (seen.has(file.path) || !MEDIA_FILE.test(name)) continue;
       seen.add(file.path);
       const video = VIDEO_FILE.test(name);
+      // The archive's file servers often fail or stall on full-size files; the thumbnail (or the copy the
+      // page shows) is then saved instead, so the post still gets a card.
+      const shown = ctx.doc.querySelector(`a[href*="${CSS.escape(file.path)}"] img`)?.src ?? null;
+      const smaller = video ? null : (thumbHost ? `${thumbHost}/thumbnail/data${file.path}` : shown);
       files.push({
         url: `${ctx.url.origin}/data${file.path}?f=${encodeURIComponent(name)}`,
         mediaType: video ? 'video' : 'image',
-        thumbUrl: !video && thumbHost ? `${thumbHost}/thumbnail/data${file.path}` : null,
+        fallbackUrl: smaller,
+        thumbUrl: smaller ?? shown,
       });
     }
     if (files.length) return files;
@@ -160,7 +165,9 @@
       const name = link.getAttribute('download') || new URL(url).searchParams.get('f') || new URL(url).pathname.split('/').pop();
       if (seen.has(url) || !MEDIA_FILE.test(name)) continue;
       seen.add(url);
-      files.push({ url, mediaType: VIDEO_FILE.test(name) ? 'video' : 'image', thumbUrl: link.querySelector('img')?.src ?? null });
+      const video = VIDEO_FILE.test(name);
+      const shown = link.querySelector('img')?.src ?? null;
+      files.push({ url, mediaType: video ? 'video' : 'image', fallbackUrl: video ? null : shown, thumbUrl: shown });
     }
     return files;
   }

@@ -27,37 +27,56 @@ export async function downloadRaw(item, job, onProgress) {
   return { blob, fileName: fileName(url, 'zip'), usedFallback };
 }
 
+/** A download that sends nothing for this long is given up, so the smaller copy can be tried. */
+const STALL_MS = 45_000;
+
 async function fetchAny(item, job, onProgress) {
-  let lastError = null;
+  const errors = [];
   for (const url of [item.url, item.fallbackUrl].filter(Boolean)) {
     const ways = url.startsWith('blob:') ? [viaPage] : [direct, viaPage];
+    let first = null;
     for (const way of ways) {
       try {
         return { blob: await way(url, job, onProgress), url, usedFallback: url !== item.url };
-      } catch (error) { lastError = error; }
+      } catch (error) { first ??= error; }
     }
+    // The extension's own attempt says why (status, timeout); the page's attempt rarely adds anything.
+    errors.push(first?.message ?? 'failed');
   }
-  throw lastError ?? new Error('Could not download the file.');
+  if (errors.length < 2) throw new Error(errors[0] ?? 'Could not download the file.');
+  throw new Error(`Full file: ${errors[0]} Smaller copy: ${errors[1]}`);
 }
 
 /** The extension's own request: cookies of the site are sent, and the page is set as Referer by a session rule. */
 async function direct(url, state, onProgress) {
-  const response = await fetch(url, { credentials: 'include' });
-  if (!response.ok) throw new Error(`The site answered ${response.status}.`);
-  const total = Number(response.headers.get('Content-Length')) || 0;
-  if (!response.body) return await response.blob();
-  const reader = response.body.getReader();
-  const chunks = [];
-  let loaded = 0;
-  onProgress({ loaded, total });
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.length;
+  const abort = new AbortController();
+  let timer = setTimeout(() => abort.abort(), STALL_MS);
+  const restart = () => { clearTimeout(timer); timer = setTimeout(() => abort.abort(), STALL_MS); };
+  try {
+    const response = await fetch(url, { credentials: 'include', signal: abort.signal });
+    if (!response.ok) throw new Error(`The site answered ${response.status}.`);
+    restart();
+    const total = Number(response.headers.get('Content-Length')) || 0;
+    if (!response.body) return await response.blob();
+    const reader = response.body.getReader();
+    const chunks = [];
+    let loaded = 0;
     onProgress({ loaded, total });
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      restart();
+      chunks.push(value);
+      loaded += value.length;
+      onProgress({ loaded, total });
+    }
+    return new Blob(chunks, { type: response.headers.get('Content-Type') ?? '' });
+  } catch (error) {
+    if (abort.signal.aborted) throw new Error(`The site sent nothing for ${STALL_MS / 1000} seconds.`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
-  return new Blob(chunks, { type: response.headers.get('Content-Type') ?? '' });
 }
 
 /** Through the page itself (its cookies and origin); also the only way to read blob: URLs. */

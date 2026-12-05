@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Save to nodeck",
   "short_name": "nodeck",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Save images, videos and whole comic or gallery pages from any site into your nodeck library.",
   "icons": {
     "16": "icons/icon-16.png",
