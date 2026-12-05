@@ -9,7 +9,8 @@
 //   title(ctx)  title for the card or comic
 //   info(ctx)   async; { title, tags: [{ name, category }], source: { name, url }, warning } for the page
 //               or, when saving one file, for that file (ctx.srcUrl, ctx.element)
-//   original(ctx)  async; URL of the full-size file for the image that was clicked (ctx.srcUrl)
+//   original(ctx)  async; URL of the full-size file for the image that was clicked (ctx.srcUrl), or an
+//               item { url, mediaType, frames, thumbUrl } (an animation to build on the server)
 //   fullImage(url) URL of the full-size file for a thumbnail URL (gallery pages)
 //   video(ctx)  async; a downloadable video file for the <video> in ctx.element (or the page),
 //               or { error } saying why there is none
@@ -44,6 +45,16 @@
   const pximgPage = (src) => src?.match(/i\.pximg\.net\/.*\/(\d+)_p(\d+)[_.]/)?.slice(1).map(Number) ?? null;
   const pixivIllust = (h, id) => once(`pixiv:${id}`, async () => (await h.json(`/ajax/illust/${id}`)).body);
   const pixivPages = (h, id) => once(`pixiv-pages:${id}`, async () => (await h.json(`/ajax/illust/${id}/pages`)).body);
+  /** An ugoira (animation) is a zip of frames plus each frame's delay; nodeck turns it into an MP4. */
+  async function pixivUgoira(h, id, thumbUrl) {
+    const meta = (await h.json(`/ajax/illust/${id}/ugoira_meta`)).body;
+    return {
+      url: meta.originalSrc ?? meta.src,
+      mediaType: 'ugoira',
+      frames: meta.frames.map((frame) => ({ file: frame.file, delay: frame.delay })),
+      thumbUrl,
+    };
+  }
 
   // ---------- Pixiv Fanbox ----------
   const fanboxPostId = (url) => url.pathname.match(/\/posts\/(\d+)/)?.[1];
@@ -77,6 +88,8 @@
         const extension = parsed.pathname.match(/\.(\w+)$/)?.[1];
         if (extension) { parsed.pathname = parsed.pathname.replace(/\.\w+$/, ''); parsed.searchParams.set('format', extension); }
       }
+      // X shows WebP copies; originals are JPEG or PNG, and format=jpg returns the original JPEG.
+      if (parsed.searchParams.get('format') === 'webp') parsed.searchParams.set('format', 'jpg');
       parsed.searchParams.set('name', 'orig');
       return parsed.href;
     } catch { return url; }
@@ -104,6 +117,85 @@
   }
   const X_VIDEO_MISSING = 'This video plays as a stream. Reload the post with the extension installed so it can see the video file, then try again.';
 
+  // ---------- Kemono-based archives ----------
+  // Post pages are /{service}/user/{creator}/post/{id}; the JSON API (/api/v1/…) lists the post's file
+  // and attachments, which are served from /data{path}. The API answers only to `Accept: text/css`.
+  const kemonoPostPath = (url) => url.pathname.match(/^\/([^/]+)\/user\/([^/]+)\/post\/([^/?#]+)/);
+  const KEMONO_HEADERS = { headers: { Accept: 'text/css' } };
+  const MEDIA_FILE = /\.(jpe?g|png|gif|webp|avif|bmp|mp4|webm|mov|m4v)$/i;
+  const VIDEO_FILE = /\.(mp4|webm|mov|m4v)$/i;
+  function kemonoPost(ctx) {
+    const match = kemonoPostPath(ctx.url);
+    if (!match) return null;
+    const [, service, user, id] = match;
+    return once(`kemono:${ctx.url.host}:${service}:${id}`, async () => {
+      let data = null;
+      try { data = await ctx.h.json(`${ctx.url.origin}/api/v1/${service}/user/${user}/post/${id}`, KEMONO_HEADERS); } catch { /* use the page */ }
+      let creator = null;
+      try { creator = await ctx.h.json(`${ctx.url.origin}/api/v1/${service}/user/${user}/profile`, KEMONO_HEADERS); } catch { /* optional */ }
+      return { service, user, id, post: data?.post ?? data, creator };
+    });
+  }
+  function kemonoFiles(ctx, post) {
+    const fromApi = post?.post ?? post;
+    const entries = [fromApi?.file, ...(fromApi?.attachments ?? [])].filter((file) => file?.path);
+    const seen = new Set();
+    const files = [];
+    const thumbHost = /(^|\.)kemono\./.test(ctx.url.hostname) ? `https://img.${ctx.url.hostname.replace(/^www\./, '')}` : null;
+    for (const file of entries) {
+      const name = file.name || file.path.split('/').pop();
+      if (seen.has(file.path) || !MEDIA_FILE.test(name)) continue;
+      seen.add(file.path);
+      const video = VIDEO_FILE.test(name);
+      files.push({
+        url: `${ctx.url.origin}/data${file.path}?f=${encodeURIComponent(name)}`,
+        mediaType: video ? 'video' : 'image',
+        thumbUrl: !video && thumbHost ? `${thumbHost}/thumbnail/data${file.path}` : null,
+      });
+    }
+    if (files.length) return files;
+    // The page itself: files as links to the originals, in post order.
+    for (const link of ctx.doc.querySelectorAll('.post__files a.fileThumb[href], .post__files a[href*="/data/"], .post__attachment a[href]')) {
+      const url = link.href;
+      const name = link.getAttribute('download') || new URL(url).searchParams.get('f') || new URL(url).pathname.split('/').pop();
+      if (seen.has(url) || !MEDIA_FILE.test(name)) continue;
+      seen.add(url);
+      files.push({ url, mediaType: VIDEO_FILE.test(name) ? 'video' : 'image', thumbUrl: link.querySelector('img')?.src ?? null });
+    }
+    return files;
+  }
+  function kemonoRule(name, hosts, extra = {}) {
+    return {
+      name,
+      hosts,
+      ...extra,
+      async info(ctx) {
+        const data = await kemonoPost(ctx);
+        if (!data) return null;
+        const post = data.post ?? {};
+        const artist = data.creator?.name || ctx.h.text(ctx.doc, '.post__user-name') || data.user;
+        return {
+          title: post.title || ctx.h.text(ctx.doc, '.post__title span') || ctx.h.text(ctx.doc, '.post__title') || undefined,
+          tags: [
+            { name: artist, category: 'artist' },
+            { name: data.service, category: 'custom' },
+            ...(post.tags ?? []).map((tag) => ({ name: tag, category: 'general' })),
+          ],
+          source: { name, url: ctx.url.href.split('#')[0] },
+        };
+      },
+      async collect(ctx) {
+        const data = await kemonoPost(ctx);
+        return data ? kemonoFiles(ctx, data.post) : null;
+      },
+      // A right-click on a post's thumbnail saves the original it links to.
+      original: (ctx) => {
+        const link = ctx.element?.closest('a[href]');
+        return link && /\/data\//.test(link.href) ? link.href : null;
+      },
+    };
+  }
+
   // ---------- PornHub ----------
   async function phVideo(ctx) {
     const definitions = ctx.hints.mediaDefinitions ?? ctx.h.scriptJson(ctx.doc, '"mediaDefinitions":');
@@ -121,11 +213,49 @@
     return null;
   }
 
+  // ---------- booru sites ----------
+  /**
+   * A booru post page shows a resized sample; the original file is in a data attribute, an
+   * "original image" link or og:image. `main` is the post's own image or player, so a right-click on
+   * another thumbnail (related posts) does not save this post's file.
+   */
+  function booru({ name, hosts, tags, postPage, main, original, video, title }) {
+    const parts = main.split(',').map((part) => part.trim());
+    const mainVideo = (doc) => {
+      const el = doc.querySelector(parts.flatMap((part) => [`${part} video`, `video${part}`, `${part} source[src]`]).join(', '))
+        ?? doc.querySelector('#gelcomVideoPlayer source[src], video#gelcomVideoPlayer');
+      if (!el || !['VIDEO', 'SOURCE'].includes(el.tagName)) return null;
+      return el.getAttribute('src') ? el.src : el.querySelector('source[src]')?.src ?? null;
+    };
+    const sampleOf = (doc) => doc.querySelector(parts.flatMap((part) => [`${part} img`, `img${part}`]).join(', '))?.src ?? null;
+    return {
+      name, hosts, tags, title, underscores: true,
+      original: (ctx) => {
+        if (ctx.element && !ctx.element.closest(main)) return null;
+        return original(ctx.doc) ?? null;
+      },
+      video: (ctx) => (video ?? mainVideo)(ctx.doc),
+      collect: ({ doc, url }) => {
+        if (!postPage(url)) return null;
+        const file = original(doc);
+        const sample = sampleOf(doc);
+        const clip = (video ?? mainVideo)(doc) ?? (/\.(mp4|webm)(\?|$)/i.test(file ?? '') ? file : null);
+        if (clip) return [{ url: clip, mediaType: 'video', thumbUrl: doc.querySelector('video[poster]')?.getAttribute('poster') ?? sample }];
+        const image = file ?? sample;
+        return image ? [{ url: image, fallbackUrl: sample && sample !== image ? sample : null, thumbUrl: sample ?? image }] : null;
+      },
+    };
+  }
+  const ogImage = (doc) => doc.querySelector('meta[property="og:image"]')?.content || null;
+  const gelbooruOriginal = (doc) => linkByText(doc, /^original image$/i)
+    ?? (/\/images\//.test(ogImage(doc) ?? '') ? ogImage(doc) : null);
+  const gelbooruPost = (url) => url.searchParams.get('page') === 'post' && url.searchParams.get('s') === 'view';
+  const moebooruOriginal = (doc) => doc.querySelector('a#png, a#highres, a.original-file-unchanged')?.href ?? null;
+
   globalThis.nodeckSites = [
-    {
+    booru({
       name: 'Danbooru',
       hosts: ['donmai.us'],
-      underscores: true,
       tags: {
         artist: '.artist-tag-list [data-tag-name]',
         character: '.character-tag-list [data-tag-name]',
@@ -133,63 +263,32 @@
         general: '.general-tag-list [data-tag-name]',
         meta: '.meta-tag-list [data-tag-name]',
       },
-      original: ({ doc }) => doc.querySelector('#post-info-size a[href], .image-view-original-link')?.href
+      postPage: (url) => /^\/posts\/\d+/.test(url.pathname),
+      main: '#image-container',
+      original: (doc) => doc.querySelector('#image-container[data-file-url]')?.dataset.fileUrl
+        ?? doc.querySelector('#post-info-size a[href], .image-view-original-link')?.href
         ?? linkByText(doc, /^download$/i),
-    },
-    {
-      name: 'Gelbooru',
-      hosts: ['gelbooru.com'],
-      underscores: true,
-      tags: gelbooruTags,
-      original: ({ doc }) => linkByText(doc, /^original image$/i),
-    },
-    {
-      name: 'Safebooru',
-      hosts: ['safebooru.org'],
-      underscores: true,
-      tags: gelbooruTags,
-      original: ({ doc }) => linkByText(doc, /^original image$/i),
-    },
-    {
+    }),
+    booru({ name: 'Gelbooru', hosts: ['gelbooru.com'], tags: gelbooruTags, postPage: gelbooruPost, main: '#image, #gelcomVideoContainer, #gelcomVideoPlayer', original: gelbooruOriginal }),
+    booru({ name: 'Safebooru', hosts: ['safebooru.org'], tags: gelbooruTags, postPage: gelbooruPost, main: '#image', original: gelbooruOriginal }),
+    booru({
       name: 'Rule 34',
       hosts: ['rule34.xxx'],
-      underscores: true,
       tags: gelbooruTags,
       title: ({ doc, h }) => {
         const artist = h.texts(doc, gelbooruTags.artist).slice(0, 2).join(', ');
         const subject = h.texts(doc, `${gelbooruTags.character}, ${gelbooruTags.copyright}`).slice(0, 2).join(', ');
         return [subject, artist && `by ${artist}`].filter(Boolean).join(' ');
       },
-      original: ({ doc }) => linkByText(doc, /^original image$/i),
-      video: ({ doc }) => doc.querySelector('#gelcomVideoPlayer source[src], video#gelcomVideoPlayer[src]')?.src ?? null,
-      // A post page holds one file: the original image or the video.
-      collect: ({ doc, url }) => {
-        if (url.searchParams.get('s') !== 'view') return null;
-        const video = doc.querySelector('#gelcomVideoPlayer source[src], video#gelcomVideoPlayer[src]')?.src;
-        if (video) return [{ url: video, mediaType: 'video', thumbUrl: doc.querySelector('#gelcomVideoPlayer')?.getAttribute('poster') ?? null }];
-        const sample = doc.querySelector('#image')?.src ?? null;
-        const image = linkByText(doc, /^original image$/i) ?? sample;
-        return image ? [{ url: image, fallbackUrl: sample, thumbUrl: sample ?? image }] : null;
-      },
-    },
-    {
-      name: 'yande.re',
-      hosts: ['yande.re'],
-      underscores: true,
-      tags: gelbooruTags,
-      original: ({ doc }) => doc.querySelector('a#png, a#highres, a.original-file-unchanged')?.href ?? null,
-    },
-    {
-      name: 'Konachan',
-      hosts: ['konachan.com', 'konachan.net'],
-      underscores: true,
-      tags: gelbooruTags,
-      original: ({ doc }) => doc.querySelector('a#png, a#highres, a.original-file-unchanged')?.href ?? null,
-    },
-    {
+      postPage: gelbooruPost,
+      main: '#image, #gelcomVideoContainer, #gelcomVideoPlayer',
+      original: gelbooruOriginal,
+    }),
+    booru({ name: 'yande.re', hosts: ['yande.re'], tags: gelbooruTags, postPage: (url) => /^\/post\/show\/\d+/.test(url.pathname), main: '#image', original: moebooruOriginal }),
+    booru({ name: 'Konachan', hosts: ['konachan.com', 'konachan.net'], tags: gelbooruTags, postPage: (url) => /^\/post\/show\/\d+/.test(url.pathname), main: '#image', original: moebooruOriginal }),
+    booru({
       name: 'e621',
       hosts: ['e621.net', 'e926.net'],
-      underscores: true,
       tags: {
         artist: '.artist-tag-list [data-name], .category-1 a.search-tag',
         copyright: '.copyright-tag-list [data-name], .category-3 a.search-tag',
@@ -197,9 +296,13 @@
         general: '.general-tag-list [data-name], .category-0 a.search-tag',
         meta: '.meta-tag-list [data-name], .category-7 a.search-tag',
       },
-      original: ({ doc }) => doc.querySelector('#image-container[data-file-url]')?.dataset.fileUrl
-        ?? linkByText(doc, /^download$/i),
-    },
+      postPage: (url) => /^\/posts\/\d+/.test(url.pathname),
+      main: '#image-container',
+      original: (doc) => doc.querySelector('#image-container[data-file-url]')?.dataset.fileUrl ?? linkByText(doc, /^download$/i),
+    }),
+    kemonoRule('Kemono', ['kemono.cr', 'kemono.su', 'kemono.party']),
+    // A Kemono-based archive; its posts are visible only when logged in, so files go through the browser.
+    kemonoRule('Pawchive', ['pawchive.pw', 'pawchive.st', 'pawchive.cc', 'pawchive.co'], { needsSession: true }),
     {
       name: 'Pixiv',
       hosts: ['pixiv.net'],
@@ -214,21 +317,23 @@
             ...(illust.tags?.tags ?? []).map((tag) => ({ name: tag.tag, category: 'general' })),
           ],
           source: { name: 'Pixiv', url: `https://www.pixiv.net/artworks/${id}` },
-          warning: illust.illustType === 2
-            ? 'This is an ugoira (animation). Pixiv offers its frames only as a ZIP, so the first frame is saved as an image.'
-            : undefined,
+
         };
       },
       async original(ctx) {
         const page = pximgPage(ctx.srcUrl);
         if (!page) return null;
+        if ((await pixivIllust(ctx.h, page[0])).illustType === 2) return await pixivUgoira(ctx.h, page[0], ctx.srcUrl);
         const pages = await pixivPages(ctx.h, page[0]);
         return pages[page[1]]?.urls?.original ?? null;
       },
       async collect(ctx) {
         const id = pixivArtworkId(ctx.url);
         if (!id) return null;
-        return (await pixivPages(ctx.h, id)).map((page) => ({
+        const pages = await pixivPages(ctx.h, id);
+        if ((await pixivIllust(ctx.h, id)).illustType === 2)
+          return [await pixivUgoira(ctx.h, id, pages[0]?.urls?.small ?? pages[0]?.urls?.regular)];
+        return pages.map((page) => ({
           url: page.urls.original, fallbackUrl: page.urls.regular ?? null, thumbUrl: page.urls.small ?? page.urls.regular,
           width: page.width, height: page.height,
         }));

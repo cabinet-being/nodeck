@@ -83,6 +83,23 @@ export class Nodeck {
       { 'Idempotency-Key': idempotencyKey }));
   }
 
+  /** nodeck downloads an animation's frames zip and builds an MP4 from it; see POST /api/cards/import-ugoira. */
+  importUgoira({ url, referer, pageUrl, title, frames }, idempotencyKey) {
+    return this.request('/api/cards/import-ugoira', this.json('POST',
+      { url, referer: /^https?:/.test(referer ?? '') ? referer : null, pageUrl: /^https?:/.test(pageUrl ?? '') ? pageUrl : null,
+        title: title || null, frames },
+      { 'Idempotency-Key': idempotencyKey }));
+  }
+
+  /** The same with the frames zip sent from the browser. */
+  uploadUgoira(blob, fileName, frames, title, idempotencyKey) {
+    const form = new FormData();
+    form.set('file', blob, fileName);
+    form.set('frames', JSON.stringify(frames));
+    if (title) form.set('title', title);
+    return this.request('/api/cards/import-ugoira', { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: form });
+  }
+
   createCollection(type, title, childCardIds, idempotencyKey) {
     return this.request('/api/cards/collections', this.json('POST',
       { type, title: title || null, childCardIds, moveFromOtherCollections: false },

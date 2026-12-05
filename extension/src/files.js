@@ -16,14 +16,24 @@ function ascii(bytes, start, end) {
 }
 
 /** Downloads item.url (or its fallback) with progress, then checks or converts the format. */
-export async function prepareFile(item, state, onProgress) {
+export async function prepareFile(item, job, onProgress) {
+  const { blob, url, usedFallback } = await fetchAny(item, job, onProgress);
+  return { ...await normalize(blob, url), usedFallback };
+}
+
+/** Downloads the file as it is (an animation's frames zip), without checking the format. */
+export async function downloadRaw(item, job, onProgress) {
+  const { blob, url, usedFallback } = await fetchAny({ ...item, fallbackUrl: null }, job, onProgress);
+  return { blob, fileName: fileName(url, 'zip'), usedFallback };
+}
+
+async function fetchAny(item, job, onProgress) {
   let lastError = null;
   for (const url of [item.url, item.fallbackUrl].filter(Boolean)) {
     const ways = url.startsWith('blob:') ? [viaPage] : [direct, viaPage];
     for (const way of ways) {
       try {
-        const blob = await way(url, state, onProgress);
-        return { ...await normalize(blob, url), usedFallback: url !== item.url };
+        return { blob: await way(url, job, onProgress), url, usedFallback: url !== item.url };
       } catch (error) { lastError = error; }
     }
   }
@@ -51,10 +61,11 @@ async function direct(url, state, onProgress) {
 }
 
 /** Through the page itself (its cookies and origin); also the only way to read blob: URLs. */
-async function viaPage(url, state, onProgress) {
+async function viaPage(url, job, onProgress) {
+  if (job.tabId == null) throw new Error('The page is no longer open.');
   onProgress({ loaded: 0, total: 0 });
   const [result] = await ext.scripting.executeScript({
-    target: { tabId: state.tabId, frameIds: [0] },
+    target: { tabId: job.tabId, frameIds: [0] },
     func: (fileUrl) => globalThis.nodeckPage?.fetchAsDataUrl(fileUrl),
     args: [url],
   });

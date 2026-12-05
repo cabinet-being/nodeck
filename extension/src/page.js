@@ -273,7 +273,13 @@
       const video = await resolveVideo(element, srcUrl, rule, ctx, warnings);
       job.items = [{ url: video.url, mediaType: 'video', error: video.error ?? null, thumbUrl: posterOf(element) }];
     } else {
-      const original = await call(rule?.original, ctx, warnings);
+      const found = await call(rule?.original, ctx, warnings);
+      if (found && typeof found === 'object') {
+        job.items = [{ ...found, fallbackUrl: null }];
+        if (warnings.length) job.warning = warnings.join(' ');
+        return job;
+      }
+      const original = found;
       // A thumbnail that links to its full image, or has a larger srcset/lazy source, saves the larger file.
       const larger = element?.tagName === 'IMG' ? imageUrl(element, rule) : null;
       const url = absolute(original) ?? larger ?? absolute(srcUrl) ?? srcUrl;
@@ -306,6 +312,7 @@
       height: item.height ?? 0,
       tiny: !!item.tiny,
       error: item.error ?? null,
+      frames: item.frames ?? null,
       thumbUrl: item.thumbUrl ?? (item.mediaType === 'video' ? null : item.fallbackUrl ?? item.url ?? null),
     }));
     return {

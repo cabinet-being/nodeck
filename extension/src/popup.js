@@ -1,16 +1,18 @@
-// Toolbar popup: the save list of the current tab. The background keeps it (and keeps saving) when this closes.
+// Toolbar popup: pick files from the current tab and queue them. The queue (queue.js) does the saving;
+// the Downloads page shows every job. Tiles are updated in place, so clicks never land on a rebuilt node.
 import { ext } from './ext.js';
 import { getServerUrl } from './api.js';
 
 const $ = (id) => document.getElementById(id);
 const CATEGORIES = ['artist', 'character', 'copyright', 'general', 'meta'];
+const DRAG_THRESHOLD = 6;
 const params = new URLSearchParams(location.search);
 let tabId = Number(params.get('tab')) || null;
 let state = null;
+let job = null;
 let serverUrl = '';
-let elapsedTimer = null;
-/** Preview images by item key, reused between renders so they do not reload on every progress update. */
-const previews = new Map();
+/** Tile nodes by item key, reused between renders. */
+const tiles = new Map();
 
 if (params.get('window')) document.body.classList.add('window');
 init().catch((error) => showError(error.message ?? String(error)));
@@ -20,10 +22,17 @@ async function init() {
   serverUrl = await getServerUrl();
   wire();
   ext.storage.onChanged.addListener((changes, area) => {
-    const change = changes[`tab:${tabId}`];
-    if (area === 'session' && change?.newValue) { state = change.newValue; render(); }
+    if (area === 'session' && changes[`tab:${tabId}`]?.newValue && !dragging) {
+      state = changes[`tab:${tabId}`].newValue;
+      render();
+    }
+    if (area === 'local' && state?.lastJobId && changes[`job:${state.lastJobId}`]) {
+      job = changes[`job:${state.lastJobId}`].newValue ?? null;
+      renderJob();
+    }
   });
   state = await send('open');
+  job = state.lastJobId ? await send('job', { jobId: state.lastJobId }) : null;
   render();
 }
 
@@ -34,16 +43,13 @@ async function send(type, extra = {}) {
 }
 
 function showError(message) {
+  $('loading').hidden = false;
   $('loading').textContent = message;
   $('loading').className = 'notice warn';
 }
 
-const busy = () => state?.job?.status === 'running';
-const locked = () => busy() || state?.job?.status === 'done';
-
-/** Sends the popup's edits to the background, which stores them for this tab. */
+/** Sends the popup's edits to the background, which keeps them for this tab. */
 async function update(changes) {
-  if (locked()) return;
   Object.assign(state, changes);
   render();
   state = await send('update', { changes });
@@ -66,15 +72,15 @@ function render() {
   for (const input of document.querySelectorAll('input[name="mode"]')) input.checked = input.value === state.mode;
   $('modeHint').textContent = state.mode === 'cards' ? 'Each file becomes its own card.'
     : state.mode === 'comic' ? 'Pages in the order shown.' : 'A group, in the order shown.';
-  for (const el of document.querySelectorAll('.form input, .media-bar button')) el.disabled = locked();
   renderTags();
   renderTiles();
-  renderProgress();
+  renderSave();
+  renderJob();
 }
 
 function setValue(id, value) {
   const input = $(id);
-  if (document.activeElement !== input && input.value !== value) input.value = value ?? '';
+  if (document.activeElement !== input && input.value !== (value ?? '')) input.value = value ?? '';
 }
 
 function hostOf(url) {
@@ -91,7 +97,6 @@ function renderTags() {
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.textContent = '×';
-    remove.disabled = locked();
     remove.setAttribute('aria-label', `Remove tag ${tag.name}`);
     remove.addEventListener('click', () => update({ tags: state.tags.filter((_, i) => i !== index) }));
     chip.append(label, remove);
@@ -101,216 +106,193 @@ function renderTags() {
 }
 
 function renderTiles() {
-  const order = state.items.filter((item) => item.selected);
-  const saveable = state.items.filter((item) => item.url);
-  $('count').textContent = `${order.length} of ${saveable.length} chosen`;
-  $('tiles').replaceChildren(...state.items.map((item, index) => tile(item, index, order.indexOf(item) + 1)));
+  const list = $('tiles');
+  const keys = new Set(state.items.map((item) => item.key));
+  for (const [key, node] of tiles) if (!keys.has(key)) { node.li.remove(); tiles.delete(key); }
+  const chosen = state.items.filter((item) => item.selected);
+  $('count').textContent = `${chosen.length} of ${state.items.filter((item) => item.url).length} chosen`;
+  state.items.forEach((item, index) => {
+    const node = tiles.get(item.key) ?? createTile(item);
+    updateTile(node, item, index, chosen.indexOf(item) + 1);
+    if (list.children[index] !== node.li) list.insertBefore(node.li, list.children[index] ?? null);
+  });
 }
 
-function tile(item, index, position) {
+const indexOfKey = (key) => state.items.findIndex((item) => item.key === key);
+
+function createTile(item) {
   const li = document.createElement('li');
-  const unsupported = !item.url;
-  li.className = `tile ${unsupported ? 'unsupported' : item.selected ? 'selected' : 'unselected'}`;
-  li.draggable = !locked() && !unsupported;
+  li.dataset.key = item.key;
   const pick = document.createElement('button');
   pick.type = 'button';
   pick.className = 'pick';
-  pick.disabled = unsupported || locked();
-  pick.title = unsupported ? item.message : item.selected ? 'Chosen — click to leave out' : 'Click to choose';
-  pick.setAttribute('aria-pressed', String(!!item.selected));
-  pick.setAttribute('aria-label', `${item.mediaType === 'video' ? 'Video' : 'Image'} ${index + 1}`);
+  // A mouse click must not move focus: focusing a half-visible tile scrolls the list.
+  pick.addEventListener('mousedown', (event) => event.preventDefault());
+  pick.addEventListener('click', () => {
+    const current = state.items[indexOfKey(item.key)];
+    if (!current?.url) return;
+    current.selected = !current.selected;
+    update({ items: state.items });
+  });
   if (item.thumbUrl) {
-    let preview = previews.get(item.key);
-    if (!preview) {
-      const img = document.createElement('img');
-      img.src = item.thumbUrl;
-      img.alt = '';
-      img.loading = 'lazy';
-      img.draggable = false;
-      img.addEventListener('error', () => {
-        const ph = placeholder(item);
-        img.replaceWith(ph);
-        previews.set(item.key, ph);
-      });
-      preview = img;
-      previews.set(item.key, preview);
-    }
-    pick.append(preview);
+    const img = document.createElement('img');
+    img.src = item.thumbUrl;
+    img.alt = '';
+    img.loading = 'lazy';
+    img.draggable = false;
+    img.addEventListener('error', () => img.replaceWith(placeholder(item)));
+    pick.append(img);
   } else {
     pick.append(placeholder(item));
   }
-  pick.addEventListener('click', () => {
-    item.selected = !item.selected;
-    update({ items: state.items });
-  });
-  li.append(pick);
-  if (item.selected) {
-    const badge = document.createElement('span');
-    badge.className = 'badge';
-    badge.textContent = String(position);
-    li.append(badge);
-  }
-  if (item.mediaType === 'video') {
-    const kind = document.createElement('span');
-    kind.className = 'kind';
-    kind.textContent = '▶ video';
-    li.append(kind);
-  }
-  li.append(...itemStatus(item));
-  if (!locked() && !unsupported) {
-    const row = document.createElement('div');
-    row.className = 'row';
-    row.append(
-      smallButton('←', `Move ${index + 1} earlier`, index === 0, () => moveTo(index, index - 1)),
-      smallButton('→', `Move ${index + 1} later`, index === state.items.length - 1, () => moveTo(index, index + 1)),
-    );
-    li.append(row);
-  }
-  li.addEventListener('dragstart', (event) => {
-    event.dataTransfer.setData('text/plain', String(index));
-    li.classList.add('dragging');
-  });
-  li.addEventListener('dragend', () => li.classList.remove('dragging'));
-  li.addEventListener('dragover', (event) => { event.preventDefault(); li.classList.add('over'); });
-  li.addEventListener('dragleave', () => li.classList.remove('over'));
-  li.addEventListener('drop', (event) => {
-    event.preventDefault();
-    li.classList.remove('over');
-    const from = Number(event.dataTransfer.getData('text/plain'));
-    if (!Number.isNaN(from)) moveTo(from, index);
-  });
-  return li;
+  const badge = document.createElement('span');
+  badge.className = 'badge';
+  const kind = document.createElement('span');
+  kind.className = 'kind';
+  kind.textContent = item.mediaType === 'video' ? '▶ video' : item.mediaType === 'ugoira' ? '▶ animation' : '';
+  kind.hidden = !kind.textContent;
+  const text = document.createElement('small');
+  const row = document.createElement('div');
+  row.className = 'row';
+  const earlier = smallButton('←', () => moveTo(indexOfKey(item.key), indexOfKey(item.key) - 1));
+  const grip = smallButton('⠿', null);
+  grip.className = 'grip';
+  grip.title = 'Drag to move';
+  const later = smallButton('→', () => moveTo(indexOfKey(item.key), indexOfKey(item.key) + 1));
+  row.append(earlier, grip, later);
+  li.append(pick, badge, kind, text, row);
+  enableDrag(grip, li, item.key);
+  const node = { li, pick, badge, text, earlier, later, grip, row };
+  tiles.set(item.key, node);
+  return node;
+}
+
+function updateTile(node, item, index, position) {
+  const unsupported = !item.url;
+  node.li.className = `tile ${unsupported ? 'unsupported' : item.selected ? 'selected' : 'unselected'}`;
+  const label = `${item.mediaType === 'video' ? 'Video' : item.mediaType === 'ugoira' ? 'Animation' : 'Image'} ${index + 1}`;
+  node.pick.setAttribute('aria-label', label);
+  node.pick.setAttribute('aria-pressed', String(!!item.selected));
+  node.pick.disabled = unsupported;
+  node.pick.title = unsupported ? item.message : item.selected ? 'Chosen — click to leave out' : 'Click to choose';
+  node.badge.hidden = !item.selected;
+  node.badge.textContent = String(position);
+  node.text.className = unsupported ? 'failed' : '';
+  node.text.textContent = unsupported ? item.message ?? 'Cannot be saved' : item.width ? `${item.width}×${item.height}` : '';
+  node.row.hidden = unsupported;
+  node.earlier.disabled = index === 0;
+  node.later.disabled = index === state.items.length - 1;
+  node.earlier.setAttribute('aria-label', `Move ${label} earlier`);
+  node.later.setAttribute('aria-label', `Move ${label} later`);
+  node.grip.setAttribute('aria-label', `Drag ${label} to another place`);
 }
 
 function placeholder(item) {
   const span = document.createElement('span');
   span.className = 'ph';
-  span.textContent = item.mediaType === 'video' ? '▶ video' : hostOf(item.url ?? '') || 'image';
+  span.textContent = item.mediaType === 'video' ? '▶ video' : item.mediaType === 'ugoira' ? '▶ animation' : hostOf(item.url ?? '') || 'image';
   return span;
 }
 
-const LABELS = {
-  preparing: 'Preparing…',
-  importing: 'nodeck is downloading…',
-  downloading: 'Downloading…',
-  uploading: 'Sending to nodeck…',
-  tagging: 'Adding tags…',
-};
-
-function itemStatus(item) {
-  const nodes = [];
-  const text = document.createElement('small');
-  if (!item.url) {
-    text.textContent = item.message ?? 'Cannot be saved';
-    text.className = 'failed';
-    return [text];
-  }
-  if (item.status === 'done') {
-    text.className = 'done';
-    const link = document.createElement('a');
-    link.href = cardUrl(item.cardId);
-    link.target = '_blank';
-    link.textContent = item.note ? `✓ Saved (${item.note})` : '✓ Saved';
-    if (item.note) link.title = 'The full-size file could not be downloaded, so the copy shown on the page was saved.';
-    text.append(link);
-  } else if (item.status === 'failed') {
-    text.className = 'failed';
-    text.textContent = `✗ ${item.message ?? 'Failed'}`;
-  } else if (LABELS[item.status]) {
-    const { loaded = 0, total = 0 } = item.progress ?? {};
-    text.textContent = item.status === 'downloading' && loaded
-      ? `Downloading ${total ? `${Math.round((loaded / total) * 100)}%` : formatSize(loaded)}`
-      : LABELS[item.status];
-    const bar = document.createElement('div');
-    bar.className = `bar-mini${total ? '' : ' busy'}`;
-    const fill = document.createElement('div');
-    if (total) fill.style.width = `${Math.round((loaded / total) * 100)}%`;
-    bar.append(fill);
-    nodes.push(bar);
-  } else if (item.width) {
-    text.textContent = `${item.width}×${item.height}`;
-  }
-  nodes.unshift(text);
-  if (item.status === 'failed' && !busy()) {
-    const retry = document.createElement('button');
-    retry.type = 'button';
-    retry.className = 'retry';
-    retry.textContent = 'Retry';
-    retry.addEventListener('click', async () => { state = await send('retry', { key: item.key }); render(); });
-    nodes.push(retry);
-  }
-  return nodes;
-}
-
-function smallButton(text, label, disabled, onClick) {
+function smallButton(text, onClick) {
   const button = document.createElement('button');
   button.type = 'button';
   button.textContent = text;
-  button.title = label;
-  button.setAttribute('aria-label', label);
-  button.disabled = disabled;
-  button.addEventListener('click', onClick);
+  button.addEventListener('mousedown', (event) => event.preventDefault());
+  if (onClick) button.addEventListener('click', onClick);
   return button;
 }
 
 function moveTo(from, to) {
-  if (locked() || to < 0 || to >= state.items.length || from === to) return;
+  if (from < 0 || to < 0 || to >= state.items.length || from === to) return;
   const items = [...state.items];
   const [moved] = items.splice(from, 1);
   items.splice(to, 0, moved);
   update({ items });
 }
 
-function renderProgress() {
+// ---------- drag to reorder (handle only, after a small movement) ----------
+
+let dragging = null;
+
+function enableDrag(handle, li, key) {
+  handle.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    handle.setPointerCapture(event.pointerId);
+    const start = { x: event.clientX, y: event.clientY };
+    let active = false;
+    let target = null;
+    let scrollTimer = null;
+    const list = $('tiles');
+    const move = (moveEvent) => {
+      const dx = moveEvent.clientX - start.x;
+      const dy = moveEvent.clientY - start.y;
+      if (!active) {
+        if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+        active = true;
+        dragging = key;
+        li.classList.add('dragging');
+      }
+      li.style.transform = `translate(${dx}px, ${dy}px)`;
+      // The tile under the pointer (the dragged tile ignores the pointer while moving).
+      const over = document.elementFromPoint(moveEvent.clientX, moveEvent.clientY)?.closest('.tile');
+      if (target && target !== over) target.classList.remove('over');
+      target = over && over !== li ? over : null;
+      target?.classList.add('over');
+      // Near the top or bottom edge, scroll the list.
+      const box = list.getBoundingClientRect();
+      const edge = moveEvent.clientY < box.top + 30 ? -12 : moveEvent.clientY > box.bottom - 30 ? 12 : 0;
+      clearInterval(scrollTimer);
+      if (edge) scrollTimer = setInterval(() => { list.scrollTop += edge; }, 30);
+    };
+    const end = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', end);
+      handle.removeEventListener('pointercancel', end);
+      clearInterval(scrollTimer);
+      li.style.transform = '';
+      li.classList.remove('dragging');
+      target?.classList.remove('over');
+      const wasActive = active;
+      dragging = null;
+      if (wasActive && target) moveTo(indexOfKey(key), indexOfKey(target.dataset.key));
+      else render();
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+  });
+}
+
+// ---------- save and the last job ----------
+
+function renderSave() {
   const chosen = state.items.filter((item) => item.selected && item.url);
-  const job = state.job ?? { status: 'idle' };
-  const save = $('save');
   const word = state.mode === 'cards' ? (chosen.length === 1 ? 'as a card' : 'as cards') : `as a ${state.mode}`;
-  save.disabled = chosen.length === 0 || busy() || job.status === 'done';
-  save.textContent = busy() ? 'Saving…' : job.status === 'done' ? 'Saved'
-    : job.status === 'failed' ? `Save again (${chosen.length})` : `Save ${chosen.length} ${word}`;
+  $('save').disabled = chosen.length === 0;
+  $('save').textContent = `Save ${chosen.length} ${word}`;
+}
 
-  const done = chosen.filter((item) => item.status === 'done').length;
-  const partial = chosen.reduce((sum, item) => sum + (item.progress?.total ? item.progress.loaded / item.progress.total : 0), 0);
-  const steps = chosen.length + (state.mode === 'cards' ? 0 : 1);
-  const finished = done + (job.status === 'done' && state.mode !== 'cards' ? 1 : 0);
-  $('progress').hidden = job.status === 'idle';
-  $('progress').classList.toggle('busy', busy() && finished === 0 && partial === 0);
-  $('progressBar').style.width = `${Math.round(((finished + partial) / Math.max(steps, 1)) * 100)}%`;
+const LABELS = { queued: 'Waiting', running: 'Saving', done: 'Saved', failed: 'Not everything was saved' };
 
-  const status = $('status');
-  status.className = `status ${job.status === 'failed' ? 'error' : job.status === 'done' ? 'ok' : ''}`;
-  status.replaceChildren();
-  clearInterval(elapsedTimer);
-  if (busy()) {
-    const line = () => `${job.step ?? `Saving ${done} of ${chosen.length}…`} ${Math.round((Date.now() - job.startedAt) / 1000)} s`;
-    status.textContent = line();
-    elapsedTimer = setInterval(() => { status.textContent = line(); }, 1000);
-  } else if (job.status === 'done') {
-    const ids = job.cardIds ?? [];
-    status.append(job.collectionId
-      ? `Saved the ${state.mode} with ${ids.length} page${ids.length === 1 ? '' : 's'}. `
-      : `Saved ${ids.length} card${ids.length === 1 ? '' : 's'}. `);
-    const links = document.createElement('div');
-    links.className = 'links';
-    if (job.collectionId) links.append(link(cardUrl(job.collectionId), `Open the ${state.mode} ↗`, 'cardLink'));
-    else ids.slice(0, 12).forEach((id, i) => links.append(link(cardUrl(id), ids.length === 1 ? 'Open in nodeck ↗' : `#${i + 1} ↗`, i ? null : 'cardLink')));
-    const again = document.createElement('button');
-    again.type = 'button';
-    again.className = 'retry';
-    again.textContent = 'Save more from this page';
-    again.addEventListener('click', async () => { state = await send('reset'); render(); });
-    links.append(again);
-    status.append(links);
-    const warnings = [...(job.catalogWarnings ?? []), ...chosen.flatMap((item) => item.catalogWarnings ?? [])];
-    if (warnings.length) {
-      const small = document.createElement('small');
-      small.className = 'warnings';
-      small.textContent = `Not applied — ${[...new Set(warnings)].join('; ')}`;
-      status.append(small);
-    }
-  } else if (job.status === 'failed') {
-    status.textContent = job.error ?? 'Not saved.';
+function renderJob() {
+  const box = $('job');
+  if (!job) { box.hidden = true; return; }
+  box.hidden = false;
+  const done = job.items.filter((item) => item.status === 'done').length;
+  const failed = job.items.filter((item) => item.status === 'failed').length;
+  const partial = job.items.reduce((sum, item) =>
+    sum + (item.status !== 'done' && item.progress?.total ? item.progress.loaded / item.progress.total : 0), 0);
+  $('jobBar').style.width = `${Math.round(((done + partial) / job.items.length) * 100)}%`;
+  $('jobProgress').classList.toggle('busy', job.status === 'running' && done === 0 && partial === 0);
+  const text = $('jobText');
+  text.className = `status ${job.status === 'failed' ? 'error' : job.status === 'done' ? 'ok' : ''}`;
+  text.replaceChildren(`${LABELS[job.status] ?? job.status}: ${done} of ${job.items.length}${failed ? `, ${failed} failed` : ''}. `);
+  if (job.status === 'done') {
+    const id = job.collectionId ?? job.items[0]?.cardId;
+    if (id) text.append(link(`${job.serverUrl ?? serverUrl}/cards/${id}`,
+      job.collectionId ? `Open the ${job.mode} ↗` : job.items.length === 1 ? 'Open the card ↗' : 'Open the first card ↗', 'cardLink'));
   }
 }
 
@@ -322,12 +304,6 @@ function link(href, text, id) {
   a.textContent = text;
   if (id) a.id = id;
   return a;
-}
-
-const cardUrl = (id) => `${state.job?.serverUrl ?? serverUrl}/cards/${id}`;
-
-function formatSize(bytes) {
-  return bytes > 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
 }
 
 // ---------- editing ----------
@@ -357,6 +333,11 @@ function wire() {
     state = await send('rescan');
     render();
   });
+  for (const id of ['downloads', 'jobDownloads']) $(id).addEventListener('click', async (event) => {
+    event.preventDefault();
+    await send('downloads');
+    if (!params.get('window')) window.close();
+  });
   $('save').addEventListener('click', async () => {
     // Edits typed but not yet confirmed with Enter or leaving the field.
     await update({
@@ -364,7 +345,9 @@ function wire() {
       source: { name: $('sourceName').value.trim(), url: $('sourceUrl').value.trim() },
     });
     if ($('tagInput').value.trim()) { await addTag($('tagInput').value); $('tagInput').value = ''; }
-    state = await send('save');
+    const result = await send('save');
+    state = result.state;
+    job = result.job;
     render();
   });
 }
